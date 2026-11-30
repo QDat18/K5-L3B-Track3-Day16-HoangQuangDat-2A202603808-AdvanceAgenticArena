@@ -72,6 +72,17 @@ from __future__ import annotations
 
 from harness.middleware import Middleware
 
+def _find_observed_doc(ctx, text: str) -> str | None:
+    """Tìm doc_id của tài liệu đã đọc nguyên vẹn có một dòng chứa `text`."""
+    if not text or ctx.corpus is None:
+        return None
+    for doc in ctx.corpus.docs:
+        if doc.body in ctx.observed_text and any(
+            text in line for line in doc.body.splitlines()
+        ):
+            return doc.doc_id
+    return None
+
 
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
@@ -79,16 +90,40 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            claims = []
+
+        kept = []
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                continue
+
+            if ctx.saw(text):
+                kept.append(claim)
+                continue
+
+            if " và " in text:
+                left, right = text.split(" và ", 1)
+                if ctx.saw(left) and ctx.saw(right):
+                    doc_left = _find_observed_doc(ctx, left)
+                    doc_right = _find_observed_doc(ctx, right)
+                    if doc_left and doc_right and doc_left != doc_right:
+                        kept.append({"text": left, "doc_id": doc_left})
+                        kept.append({"text": right, "doc_id": doc_right})
+                        report["abstain"] = True
+
+        report["claims"] = kept
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = "Không đủ căn cứ trong tài liệu đã tra cứu để kết luận."
+        else:
+            report["citations"] = sorted(
+                {c["doc_id"] for c in kept if c.get("doc_id")}
+            )
+        return report
